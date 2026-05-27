@@ -45,6 +45,33 @@ function ollamaRequest(method, urlPath, body) {
     });
 }
 
+// ── Generic HTTP GET (for provider status checks) ────────────────────────────
+function httpGet(urlStr, timeoutMs = 3000) {
+    return new Promise((resolve, reject) => {
+        let url;
+        try { url = new URL(urlStr); } catch (e) { return reject(e); }
+        const proto = url.protocol === 'https:' ? require('https') : http;
+        let req;
+        const timer = setTimeout(() => { req && req.destroy(); reject(new Error('timeout')); }, timeoutMs);
+        req = proto.get({
+            hostname: url.hostname,
+            port: url.port || (url.protocol === 'https:' ? 443 : 80),
+            path: url.pathname + url.search,
+            headers: { 'Accept': 'application/json' }
+        }, res => {
+            clearTimeout(timer);
+            const chunks = [];
+            res.on('data', c => chunks.push(c));
+            res.on('end', () => {
+                const text = Buffer.concat(chunks).toString();
+                try { resolve({ status: res.statusCode, data: JSON.parse(text) }); }
+                catch { resolve({ status: res.statusCode, data: text }); }
+            });
+        });
+        req.on('error', e => { clearTimeout(timer); reject(e); });
+    });
+}
+
 // ── Config ───────────────────────────────────────────────────────────────────
 app.get('/api/config', async (req, res) => {
     res.json(await configManager.readConfig());
@@ -53,6 +80,43 @@ app.get('/api/config', async (req, res) => {
 app.post('/api/config', async (req, res) => {
     const ok = await configManager.writeConfig(req.body);
     ok ? res.json({ ok: true }) : res.status(500).json({ error: 'Write failed' });
+});
+
+// ── All providers status ──────────────────────────────────────────────────────
+app.get('/api/providers/status', async (req, res) => {
+    const cfg = await configManager.readConfig();
+    const providers = cfg.provider || {};
+
+    const results = await Promise.all(
+        Object.entries(providers).map(async ([id, provider]) => {
+            const baseURL = (provider.options?.baseURL || '').replace(/\/$/, '');
+            const isLocal = /127\.0\.0\.1|localhost/.test(baseURL);
+
+            let online = false;
+            let liveModels = [];
+
+            try {
+                const { status, data } = await httpGet(baseURL + '/models');
+                if (status === 200) {
+                    online = true;
+                    const list = data.data || data.models || [];
+                    liveModels = list.map(m => m.id || m.name).filter(Boolean);
+                }
+            } catch {}
+
+            return {
+                id,
+                name: provider.name || id,
+                baseURL,
+                isLocal,
+                online,
+                configuredModels: provider.models || {},
+                liveModels,
+            };
+        })
+    );
+
+    res.json(results);
 });
 
 // ── Ollama status ─────────────────────────────────────────────────────────────

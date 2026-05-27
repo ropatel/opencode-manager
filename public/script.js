@@ -1,12 +1,13 @@
 // ─── State ─────────────────────────────────────────────────────────────────────
 let config = {};
 let ollamaOnline = false;
+let providerStatuses = [];
 let pendingPerms = {};
 
 // ─── Boot ──────────────────────────────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', async () => {
     setupNav();
-    await Promise.all([loadConfig(), checkOllama()]);
+    await Promise.all([loadConfig(), checkProviders()]);
     showView('overview');
     renderRecommendedGrid();
 });
@@ -66,13 +67,17 @@ async function saveConfigData(data) {
 
 function cloneConfig() { return JSON.parse(JSON.stringify(config)); }
 
-// ─── Ollama ─────────────────────────────────────────────────────────────────────
-async function checkOllama() {
+// ─── Providers ───────────────────────────────────────────────────────────────────
+async function checkProviders() {
     try {
-        const r = await fetch('/api/ollama/status');
-        const d = await r.json();
-        ollamaOnline = d.online;
-    } catch { ollamaOnline = false; }
+        const r = await fetch('/api/providers/status');
+        providerStatuses = await r.json();
+        // Keep ollamaOnline for pull/create model features
+        ollamaOnline = providerStatuses.some(p => p.isLocal && /ollama/i.test(p.id) && p.online);
+    } catch {
+        providerStatuses = [];
+        ollamaOnline = false;
+    }
 }
 
 // ─── Toast ──────────────────────────────────────────────────────────────────────
@@ -90,25 +95,24 @@ function toast(msg, type = 'info') {
 
 // ─── Overview ───────────────────────────────────────────────────────────────────
 function renderOverview() {
-    const baseURL = config?.provider?.ollama?.baseURL || 'http://localhost:11434/v1';
-    const activeModel = config?.model || '—';
     const permCount = Object.keys(config?.permissions || {}).length;
     const instrCount = (config?.instructions || []).length;
 
-    document.getElementById('overview-stats').innerHTML = `
+    const providerCards = providerStatuses.map(p => `
         <div class="stat-card">
-            <div class="stat-label">Ollama</div>
-            <div class="stat-value ${ollamaOnline ? 'text-green' : 'text-red'}">
-                <span class="dot ${ollamaOnline ? 'dot-green' : 'dot-red'}"></span>
-                ${ollamaOnline ? 'Online' : 'Offline'}
+            <div class="stat-label" style="display:flex;align-items:center;gap:6px;">
+                ${escHtml(p.name)}
+                <span class="loc-badge ${p.isLocal ? 'loc-local' : 'loc-remote'}">${p.isLocal ? 'Local' : 'Remote'}</span>
             </div>
-            <div class="stat-sub">${baseURL}</div>
+            <div class="stat-value ${p.online ? 'text-green' : 'text-red'}">
+                <span class="dot ${p.online ? 'dot-green' : 'dot-red'}"></span>
+                ${p.online ? 'Online' : 'Offline'}
+            </div>
+            <div class="stat-sub" style="overflow:hidden;text-overflow:ellipsis;">${escHtml(p.baseURL)}</div>
         </div>
-        <div class="stat-card">
-            <div class="stat-label">Active Model</div>
-            <div class="stat-value sm">${activeModel}</div>
-            <div class="stat-sub">Current selection</div>
-        </div>
+    `).join('');
+
+    document.getElementById('overview-stats').innerHTML = providerCards + `
         <div class="stat-card">
             <div class="stat-label">Permissions</div>
             <div class="stat-value">${permCount}</div>
@@ -165,27 +169,75 @@ async function saveSettings() {
 }
 
 // ─── Providers ──────────────────────────────────────────────────────────────────
-function renderProviders() {
-    const url = config?.provider?.ollama?.baseURL || 'http://localhost:11434/v1';
-    document.getElementById('provider-url').value = url;
-    document.getElementById('provider-ip').value = '';
-}
+async function renderProviders() {
+    const container = document.getElementById('providers-container');
+    container.innerHTML = '<div class="loading"><span class="spin"></span> Checking providers...</div>';
 
-function useThisIP() {
-    const ip = document.getElementById('provider-ip').value.trim();
-    if (!ip) return toast('Enter an IP address first', 'error');
-    document.getElementById('provider-url').value = `http://${ip}:11434/v1`;
-    document.getElementById('provider-ip').value = '';
-    toast('URL updated — click Save Provider to apply', 'info');
-}
+    try {
+        const r = await fetch('/api/providers/status');
+        providerStatuses = await r.json();
+    } catch (e) {
+        container.innerHTML = `<p class="text-red" style="padding:20px 0;">Failed to load providers: ${escHtml(e.message)}</p>`;
+        return;
+    }
 
-async function saveProvider() {
-    const url = document.getElementById('provider-url').value.trim();
-    if (!url) return toast('Enter a valid URL', 'error');
-    const next = cloneConfig();
-    if (!next.provider) next.provider = {};
-    next.provider.ollama = { name: 'Ollama', baseURL: url };
-    await saveConfigData(next);
+    if (!providerStatuses.length) {
+        container.innerHTML = `
+            <div class="empty-state">
+                <div class="empty-state-title">No providers configured</div>
+                <div class="empty-state-desc">Add providers to <code>~/.config/opencode/opencode.json</code></div>
+            </div>`;
+        return;
+    }
+
+    container.innerHTML = `<div class="providers-grid">${providerStatuses.map(p => {
+        const configEntries = Object.entries(p.configuredModels);
+        const configuredIds = new Set(Object.keys(p.configuredModels));
+        const extraLive = p.liveModels.filter(id => !configuredIds.has(id));
+
+        return `
+        <div class="provider-card">
+            <div class="provider-card-header">
+                <div class="provider-title-row">
+                    <span class="provider-name">${escHtml(p.name)}</span>
+                    <span class="loc-badge ${p.isLocal ? 'loc-local' : 'loc-remote'}">${p.isLocal ? 'Local' : 'Remote'}</span>
+                </div>
+                <div class="provider-status ${p.online ? 'text-green' : 'text-red'}">
+                    <span class="dot ${p.online ? 'dot-green' : 'dot-red'}"></span>
+                    ${p.online ? 'Online' : 'Offline'}
+                </div>
+                <div class="provider-url">${escHtml(p.baseURL)}</div>
+            </div>
+            <div class="provider-card-body">
+                ${configEntries.length ? `
+                    <div class="model-section-label">Configured in OpenCode</div>
+                    ${configEntries.map(([modelId, modelCfg]) => {
+                        const isLive = p.online && p.liveModels.includes(modelId);
+                        return `
+                        <div class="provider-model-row">
+                            <div class="provider-model-info">
+                                <span class="provider-model-name">${escHtml(modelCfg.name || modelId)}</span>
+                                <span class="provider-model-id">${escHtml(modelId)}</span>
+                            </div>
+                            <span class="live-dot ${isLive ? 'live-on' : 'live-off'}" title="${isLive ? 'Running on server' : p.online ? 'Not found on server' : 'Server offline'}"></span>
+                        </div>`;
+                    }).join('')}
+                ` : `<p class="text-faint" style="font-size:12px;padding:4px 0;">No models configured for this provider</p>`}
+
+                ${extraLive.length ? `
+                    <div class="model-section-label" style="margin-top:14px;">Also on Server (not in config)</div>
+                    ${extraLive.map(id => `
+                        <div class="provider-model-row faint-row">
+                            <span class="provider-model-id">${escHtml(id)}</span>
+                            <span class="live-dot live-on"></span>
+                        </div>
+                    `).join('')}
+                ` : ''}
+
+                ${!p.online ? `<p class="text-faint" style="font-size:12px;margin-top:10px;">Server unreachable — cannot verify live models</p>` : ''}
+            </div>
+        </div>`;
+    }).join('')}</div>`;
 }
 
 // ─── Permissions ────────────────────────────────────────────────────────────────
@@ -293,60 +345,68 @@ async function saveRawJson() {
 // ─── Models ──────────────────────────────────────────────────────────────────────
 async function renderModels() {
     const container = document.getElementById('models-container');
-
-    if (!ollamaOnline) {
-        container.innerHTML = `
-            <div class="empty-state">
-                <div class="empty-state-title">Ollama is offline</div>
-                <div class="empty-state-desc">Start Ollama to view and manage installed models</div>
-            </div>`;
-        return;
-    }
-
     container.innerHTML = '<div class="loading"><span class="spin"></span> Loading models...</div>';
 
     try {
-        const r = await fetch('/api/ollama/models');
-        const models = await r.json();
+        const r = await fetch('/api/providers/status');
+        providerStatuses = await r.json();
+    } catch (e) {
+        container.innerHTML = `<p class="text-red" style="padding:20px 0;">Failed to load: ${escHtml(e.message)}</p>`;
+        return;
+    }
 
-        if (!models.length) {
-            container.innerHTML = `
-                <div class="empty-state">
-                    <div class="empty-state-title">No models installed</div>
-                    <div class="empty-state-desc">Go to <strong>Pull Model</strong> to download one</div>
-                </div>`;
-            return;
-        }
+    const local  = providerStatuses.filter(p => p.isLocal);
+    const remote = providerStatuses.filter(p => !p.isLocal);
 
-        container.innerHTML = `<div class="models-grid">${models.map(m => {
-            const active = m.name === config.model;
-            const size   = m.size ? (m.size / 1e9).toFixed(1) + ' GB' : '';
-            const date   = m.modified_at ? new Date(m.modified_at).toLocaleDateString() : '';
-            return `
-            <div class="model-card ${active ? 'active-model' : ''}">
-                <div class="model-name">
-                    ${escHtml(m.name)}
-                    ${active ? '<span class="model-badge">Active</span>' : ''}
+    function buildSection(providers, label) {
+        if (!providers.length) return '';
+
+        const models = providers.flatMap(p =>
+            Object.entries(p.configuredModels).map(([modelId, modelCfg]) => ({
+                provider: p,
+                modelId,
+                displayName: modelCfg.name || modelId,
+                isLive: p.online && p.liveModels.includes(modelId),
+                canDelete: p.isLocal && /ollama/i.test(p.id),
+            }))
+        );
+
+        if (!models.length) return '';
+
+        const isLocal = label === 'Local';
+        return `
+            <div class="models-section">
+                <div class="models-section-header">
+                    <span class="loc-badge ${isLocal ? 'loc-local' : 'loc-remote'}">${label}</span>
+                    <span class="models-section-count">${models.length} model${models.length !== 1 ? 's' : ''}</span>
                 </div>
-                <div class="model-meta">
-                    ${size ? `<span>${size}</span>` : ''}
-                    ${date ? `<span>${date}</span>` : ''}
-                </div>
-                <div class="model-actions">
-                    ${!active ? `<button class="btn btn-secondary btn-sm" onclick="setActiveModel('${escAttr(m.name)}')">Set Active</button>` : ''}
-                    <button class="btn btn-danger btn-sm" onclick="deleteModel('${escAttr(m.name)}')">Delete</button>
+                <div class="models-grid">
+                    ${models.map(m => `
+                    <div class="model-card">
+                        <div class="model-name">${escHtml(m.displayName)}</div>
+                        <div class="model-meta">
+                            <span>${escHtml(m.provider.name)}</span>
+                            <span class="${m.isLive ? 'text-green' : 'text-red'}" style="display:flex;align-items:center;gap:5px;">
+                                <span class="dot ${m.isLive ? 'dot-green' : 'dot-red'}"></span>
+                                ${m.isLive ? 'Live' : m.provider.online ? 'Not loaded' : 'Server offline'}
+                            </span>
+                        </div>
+                        <div class="model-id-display">${escHtml(m.modelId)}</div>
+                        ${m.canDelete ? `
+                        <div class="model-actions">
+                            <button class="btn btn-danger btn-sm" onclick="deleteModel('${escAttr(m.modelId)}')">Delete</button>
+                        </div>` : ''}
+                    </div>`).join('')}
                 </div>
             </div>`;
-        }).join('')}</div>`;
-    } catch (e) {
-        container.innerHTML = `<p class="text-red" style="padding:20px 0;">Failed to load: ${e.message}</p>`;
     }
-}
 
-async function setActiveModel(name) {
-    const next = cloneConfig();
-    next.model = name;
-    if (await saveConfigData(next)) renderModels();
+    const html = buildSection(local, 'Local') + buildSection(remote, 'Remote');
+    container.innerHTML = html || `
+        <div class="empty-state">
+            <div class="empty-state-title">No models configured</div>
+            <div class="empty-state-desc">Add models to your providers in opencode.json</div>
+        </div>`;
 }
 
 async function deleteModel(name) {
